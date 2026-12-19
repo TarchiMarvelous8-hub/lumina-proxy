@@ -75,6 +75,28 @@ export default {
       return withCors(Response.json({ error: { message: 'Invalid request body.' } }, { status: 400 }));
     }
 
+    // ---- Picture making (Cloudflare Workers AI, free daily allowance) ----
+    // The app sends { image: { prompt } }. The Worker asks the FLUX image model for a
+    // picture and returns it as base64. It needs the AI binding in wrangler.toml:
+    //   [ai]
+    //   binding = "AI"
+    if (body.image && body.image.prompt) {
+      if (!env.AI) return withCors(Response.json({ lumina_image_error: 'not_configured' }, { status: 503 }));
+      try {
+        const out = await env.AI.run('@cf/black-forest-labs/flux-1-schnell', {
+          prompt: String(body.image.prompt).slice(0, 2000),
+          steps: 4
+        });
+        const b64 = out && (typeof out === 'string' ? out : out.image);
+        if (!b64) return withCors(Response.json({ lumina_image_error: 'failed' }, { status: 502 }));
+        return withCors(Response.json({ image: b64, mime: 'image/jpeg' }));
+      } catch (err) {
+        const msg = String((err && err.message) || err);
+        const code = /limit|quota|neuron|capacity|exceed|429/i.test(msg) ? 'quota' : 'failed';
+        return withCors(Response.json({ lumina_image_error: code, detail: msg.slice(0, 200) }, { status: code === 'quota' ? 429 : 502 }));
+      }
+    }
+
     const model = body.model || 'gemini-3.7-flash';
 
     // ---- Optional web search (free Tavily API) ----

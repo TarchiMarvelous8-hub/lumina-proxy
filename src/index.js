@@ -80,21 +80,25 @@ export default {
     // picture and returns it as base64. It needs the AI binding in wrangler.toml:
     //   [ai]
     //   binding = "AI"
-    if (body.image && body.image.prompt) {
-      if (!env.AI) return withCors(Response.json({ lumina_image_error: 'not_configured' }, { status: 503 }));
+    const runImage = async (prompt) => {
+      if (!env.AI) return { error: 'not_configured' };
       try {
         const out = await env.AI.run('@cf/black-forest-labs/flux-1-schnell', {
-          prompt: String(body.image.prompt).slice(0, 2000),
+          prompt: String(prompt).slice(0, 2000),
           steps: 4
         });
         const b64 = out && (typeof out === 'string' ? out : out.image);
-        if (!b64) return withCors(Response.json({ lumina_image_error: 'failed' }, { status: 502 }));
-        return withCors(Response.json({ image: b64, mime: 'image/jpeg' }));
+        return b64 ? { image: b64 } : { error: 'failed' };
       } catch (err) {
         const msg = String((err && err.message) || err);
-        const code = /limit|quota|neuron|capacity|exceed|429/i.test(msg) ? 'quota' : 'failed';
-        return withCors(Response.json({ lumina_image_error: code, detail: msg.slice(0, 200) }, { status: code === 'quota' ? 429 : 502 }));
+        return { error: /limit|quota|neuron|capacity|exceed|429/i.test(msg) ? 'quota' : 'failed', detail: msg.slice(0, 200) };
       }
+    };
+    if (body.image && body.image.prompt) {
+      const gen = await runImage(body.image.prompt);
+      if (gen.image) return withCors(Response.json({ image: gen.image, mime: 'image/jpeg' }));
+      const status = gen.error === 'not_configured' ? 503 : gen.error === 'quota' ? 429 : 502;
+      return withCors(Response.json({ lumina_image_error: gen.error, detail: gen.detail }, { status }));
     }
 
     const model = body.model || 'gemini-3.7-flash';
@@ -143,12 +147,26 @@ export default {
       else { sources = sr.results.map((x) => ({ title: x.title, url: x.url })); systemInstruction = withSearchNote(String(body.search.query).slice(0, 300), sr.results); }
     }
 
-    const searchTool = [{ functionDeclarations: [{
+    const searchDecl = {
       name: 'web_search',
       description: 'Search the web for current or up-to-date information. Use it for news, prices, weather, sports results, recent releases, who currently holds a role, or anything that may have changed after your training. Do not use it for coding help, maths, creative writing, or timeless general knowledge.',
       parameters: { type: 'OBJECT', properties: { query: { type: 'STRING', description: 'A short, specific web search query' } }, required: ['query'] }
-    }] }];
-    const autoTool = !!body.autoSearch && !body.search && !!env.TAVILY_API_KEY;
+    };
+    // Lumina's own choice to draw: the app sends { autoImage: true } when the Image tab is on.
+    // Gemini gets a generate_image tool and calls it only when the user asks for a picture.
+    const imageDecl = {
+      name: 'generate_image',
+      description: 'Draw a picture for the user. Use it ONLY when the user clearly asks you to draw, make, create, generate or show a picture, image, illustration, photo, wallpaper, logo or artwork of something. Never use it for ordinary questions or conversation.',
+      parameters: { type: 'OBJECT', properties: {
+        prompt: { type: 'STRING', description: 'A vivid, detailed English description of the picture: subject, setting, style, lighting, mood' },
+        caption: { type: 'STRING', description: 'One short friendly sentence shown with the picture, in the language the user is writing in' }
+      }, required: ['prompt'] }
+    };
+    const autoSearchOn = !!body.autoSearch && !body.search && !!env.TAVILY_API_KEY;
+    const autoImageOn = !!body.autoImage && !!env.AI;
+    const toolDecls = [...(autoSearchOn ? [searchDecl] : []), ...(autoImageOn ? [imageDecl] : [])];
+    const autoTools = toolDecls.length ? [{ functionDeclarations: toolDecls }] : null;
+    const autoTool = !!autoTools;
 
     // Optional extras from the app (for example a higher "thinking level" on
     // the small Lite models, which otherwise barely think before answering).
@@ -173,7 +191,7 @@ export default {
 
     let upstream;
     try {
-      const firstExtra = autoTool ? { tools: searchTool } : {};
+      const firstExtra = autoTool ? { tools: autoTools } : {};
       upstream = await callGemini(true, firstExtra);
       // Safety net: if a model rejects the extra settings (400), quietly retry
       // once without them so chat never breaks because of an optional extra.
@@ -199,6 +217,29 @@ export default {
         const first = await readJson(upstream);
         const content = first && first.candidates && first.candidates[0] && first.candidates[0].content;
         const fc = content && (content.parts || []).find((x) => x.functionCall && x.functionCall.name === 'web_search');
+        const ic = content && (content.parts || []).find((x) => x.functionCall && x.functionCall.name === 'generate_image');
+        if (ic && autoImageOn) {
+          // Lumina decided to draw: make the picture now and answer straight away (no second Gemini request).
+          const args = ic.functionCall.args || {};
+          const imgPrompt = String(args.prompt || lastUser).slice(0, 2000);
+          const caption = String(args.caption || '').slice(0, 300);
+          const gen = await runImage(imgPrompt);
+          if (gen.image) {
+            return withCors(Response.json({
+              candidates: [{ content: { role: 'model', parts: [{ text: caption }] }, finishReason: 'STOP' }],
+              lumina_image: { data: gen.image, mime: 'image/jpeg', prompt: imgPrompt }
+            }));
+          }
+          const sorry = gen.error === 'quota'
+            ? "I tried to draw that, but today's free picture allowance is used up. It refills at midnight UTC."
+            : gen.error === 'not_configured'
+              ? "I tried to draw that, but picture making isn't switched on in the Worker yet."
+              : "I tried to draw that, but the picture didn't come out. Please try again.";
+          return withCors(Response.json({
+            candidates: [{ content: { role: 'model', parts: [{ text: sorry }] }, finishReason: 'STOP' }],
+            lumina_image_error: gen.error
+          }));
+        }
         const firstText = textOf(first);
 
         if (fc) {
@@ -212,7 +253,7 @@ export default {
           // survives) together with the search results, and have it answer.
           const modelTurn = Object.assign({ role: 'model' }, content);
           const followUp = [...body.contents, modelTurn, { role: 'user', parts: [{ functionResponse: { name: 'web_search', response: fnResponse } }] }];
-          let second = await callGemini(true, { tools: searchTool, toolConfig: { functionCallingConfig: { mode: 'NONE' } }, contents: followUp });
+          let second = await callGemini(true, { tools: autoTools, toolConfig: { functionCallingConfig: { mode: 'NONE' } }, contents: followUp });
           const secondText = second.ok ? textOf(await readJson(second)) : '';
           if (!second.ok || !secondText || FAKE_CALL.test(secondText)) {
             // The exchange was rejected, came back empty, or the model wrote another fake tool call.

@@ -270,6 +270,134 @@ function safeCalc(expression) {
   catch (err) { return { expression: expr, error: String((err && err.message) || err).slice(0, 160) }; }
 }
 
+// ---------- Date and time tool for Lumina ----------
+// Exact calendar maths and time zones, worked out with real dates instead of guessed by the model.
+const DT_DAYS = ['Sunday', 'Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday'];
+const DT_MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const dtPad = (n, w = 2) => String(n).padStart(w, '0');
+const dtLeap = (y) => (y % 4 === 0 && y % 100 !== 0) || y % 400 === 0;
+const dtDim = (y, m) => [31, dtLeap(y) ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][m - 1];
+const dtUtcDay = (y, m, d) => Math.floor(Date.UTC(y, m - 1, d) / 86400000);
+const dtWeekday = (y, m, d) => new Date(Date.UTC(y, m - 1, d)).getUTCDay();
+function dtCheckZone(tz) { try { new Intl.DateTimeFormat('en-US', { timeZone: tz }); return tz; } catch (e) { throw new Error('Unknown time zone "' + tz + '". Use a name like Africa/Douala or America/New_York.'); } }
+function dtParts(date, tz) {
+  const f = new Intl.DateTimeFormat('en-US', { timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23' });
+  const o = {}; f.formatToParts(date).forEach((p) => { if (p.type !== 'literal') o[p.type] = parseInt(p.value, 10); });
+  return { y: o.year, m: o.month, d: o.day, hh: o.hour % 24, mm: o.minute, ss: o.second };
+}
+function dtOffsetMs(date, tz) { const p = dtParts(date, tz); return Date.UTC(p.y, p.m - 1, p.d, p.hh, p.mm, p.ss) - Math.floor(date.getTime() / 1000) * 1000; }
+function dtZonedToInstant(p, tz) {   // wall-clock time in a zone -> the real moment
+  const guess = Date.UTC(p.y, p.m - 1, p.d, p.hh || 0, p.mm || 0, p.ss || 0);
+  let off = dtOffsetMs(new Date(guess), tz), inst = guess - off;
+  const off2 = dtOffsetMs(new Date(inst), tz);
+  if (off2 !== off) inst = guess - off2;
+  return new Date(inst);
+}
+const dtOffsetLabel = (ms) => { const s = ms < 0 ? '-' : '+', a = Math.abs(ms) / 60000; return 'UTC' + s + dtPad(Math.floor(a / 60)) + ':' + dtPad(a % 60); };
+function dtIsoWeek(y, m, d) {
+  const date = new Date(Date.UTC(y, m - 1, d)), day = date.getUTCDay() || 7;
+  date.setUTCDate(date.getUTCDate() + 4 - day);
+  const y0 = new Date(Date.UTC(date.getUTCFullYear(), 0, 1));
+  return { week: Math.ceil(((date - y0) / 86400000 + 1) / 7), year: date.getUTCFullYear() };
+}
+function dtParse(s, tz) {   // "today", "now", YYYY-MM-DD, YYYY-MM-DDTHH:MM
+  const str = String(s == null ? '' : s).trim();
+  if (!str || /^(today|now)$/i.test(str)) { const p = dtParts(new Date(), tz); return Object.assign(p, { hasTime: /^now$/i.test(str) || !str, isNow: true }); }
+  const m = str.match(/^(\d{4})-(\d{1,2})-(\d{1,2})(?:[T ](\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
+  if (!m) throw new Error('Write dates as YYYY-MM-DD (or YYYY-MM-DDTHH:MM): "' + str + '" was not understood');
+  const y = +m[1], mo = +m[2], d = +m[3];
+  if (mo < 1 || mo > 12 || d < 1 || d > dtDim(y, mo)) throw new Error(str + ' is not a real date');
+  return { y, m: mo, d, hh: m[4] ? +m[4] : 0, mm: m[5] ? +m[5] : 0, ss: m[6] ? +m[6] : 0, hasTime: !!m[4] };
+}
+function dtDescribe(p) {
+  const wd = dtWeekday(p.y, p.m, p.d), iw = dtIsoWeek(p.y, p.m, p.d);
+  return { weekday: DT_DAYS[wd], date: DT_MONTHS[p.m - 1] + ' ' + p.d + ', ' + p.y, iso_date: p.y + '-' + dtPad(p.m) + '-' + dtPad(p.d), day_of_year: dtUtcDay(p.y, p.m, p.d) - dtUtcDay(p.y, 1, 1) + 1, iso_week: iw.week, days_in_month: dtDim(p.y, p.m), leap_year: dtLeap(p.y) };
+}
+function dtFmtMoment(date, tz) {
+  const p = dtParts(date, tz), off = dtOffsetMs(date, tz), h12 = ((p.hh + 11) % 12) + 1;
+  return { local: DT_DAYS[dtWeekday(p.y, p.m, p.d)] + ' ' + DT_MONTHS[p.m - 1] + ' ' + p.d + ', ' + p.y + ', ' + dtPad(p.hh) + ':' + dtPad(p.mm) + ' (' + h12 + ':' + dtPad(p.mm) + ' ' + (p.hh < 12 ? 'AM' : 'PM') + ')', timezone: tz, utc_offset: dtOffsetLabel(off), iso: p.y + '-' + dtPad(p.m) + '-' + dtPad(p.d) + 'T' + dtPad(p.hh) + ':' + dtPad(p.mm) + ':' + dtPad(p.ss) };
+}
+function dtCalendarDiff(a, b) {   // a earlier than b
+  let years = b.y - a.y, months = b.m - a.m, days = b.d - a.d;
+  if (days < 0) { months--; const pm = b.m === 1 ? 12 : b.m - 1, py = b.m === 1 ? b.y - 1 : b.y; days += dtDim(py, pm); }
+  if (months < 0) { years--; months += 12; }
+  return { years, months, days };
+}
+function dtAddMonths(p, n) {
+  const total = p.y * 12 + (p.m - 1) + n, y = Math.floor(total / 12), m = (total % 12 + 12) % 12 + 1;
+  return Object.assign({}, p, { y, m, d: Math.min(p.d, dtDim(y, m)) });
+}
+function runDateTime(args, userTz) {
+  const op = String(args.operation || 'now').toLowerCase();
+  try {
+    const tz = dtCheckZone(String(args.timezone || userTz || 'UTC'));
+    if (op === 'now') { const now = new Date(), f = dtFmtMoment(now, tz), p = dtParts(now, tz); return Object.assign({ operation: 'now' }, f, dtDescribe(p), { unix_seconds: Math.floor(now.getTime() / 1000) }); }
+    if (op === 'weekday' || op === 'info') { const p = dtParse(args.date, tz); return Object.assign({ operation: 'weekday' }, dtDescribe(p)); }
+    if (op === 'days_between') {
+      const a = dtParse(args.date, tz), b = dtParse(args.date2, tz), da = dtUtcDay(a.y, a.m, a.d), db = dtUtcDay(b.y, b.m, b.d), diff = db - da;
+      const first = diff >= 0 ? a : b, second = diff >= 0 ? b : a;
+      return { operation: 'days_between', from: dtDescribe(a), to: dtDescribe(b), days: diff, absolute_days: Math.abs(diff), weeks_and_days: Math.floor(Math.abs(diff) / 7) + ' weeks and ' + (Math.abs(diff) % 7) + ' days', calendar_difference: dtCalendarDiff(first, second), direction: diff > 0 ? 'the second date is after the first' : diff < 0 ? 'the second date is before the first' : 'same day' };
+    }
+    if (op === 'add') {
+      const unit = String(args.unit || 'days').toLowerCase().replace(/s$/, ''), n = Number(args.amount);
+      if (!Number.isFinite(n)) throw new Error('amount must be a number');
+      let p = dtParse(args.date, tz);
+      if (['day', 'week', 'month', 'year'].includes(unit)) {
+        if (!Number.isInteger(n)) throw new Error('amount must be a whole number for ' + unit + 's');
+        if (unit === 'month') p = dtAddMonths(p, n); else if (unit === 'year') p = dtAddMonths(p, n * 12);
+        else { const t = new Date(Date.UTC(p.y, p.m - 1, p.d) + n * (unit === 'week' ? 7 : 1) * 86400000); p = Object.assign({}, p, { y: t.getUTCFullYear(), m: t.getUTCMonth() + 1, d: t.getUTCDate() }); }
+        const out = Object.assign({ operation: 'add', amount: n, unit }, dtDescribe(p));
+        if (p.hasTime) out.time = dtPad(p.hh) + ':' + dtPad(p.mm);
+        return out;
+      }
+      if (['hour', 'minute'].includes(unit)) {
+        const start = p.isNow ? new Date() : dtZonedToInstant(p, tz), end = new Date(start.getTime() + n * (unit === 'hour' ? 3600000 : 60000));
+        return Object.assign({ operation: 'add', amount: n, unit }, dtFmtMoment(end, tz));
+      }
+      throw new Error('unit must be days, weeks, months, years, hours or minutes');
+    }
+    if (op === 'convert') {
+      const to = dtCheckZone(String(args.to_timezone || 'UTC')), p = dtParse(args.date || 'now', tz);
+      const inst = p.isNow ? new Date() : dtZonedToInstant(p, tz);
+      return { operation: 'convert', from: dtFmtMoment(inst, tz), to: dtFmtMoment(inst, to) };
+    }
+    if (op === 'until') {
+      const p = dtParse(args.date, tz), inst = dtZonedToInstant(p, tz), ms = inst.getTime() - Date.now(), a = Math.abs(ms);
+      const days = Math.floor(a / 86400000), hours = Math.floor(a % 86400000 / 3600000), minutes = Math.floor(a % 3600000 / 60000);
+      return { operation: 'until', target: dtFmtMoment(inst, tz), is_in_the_past: ms < 0, difference: days + ' days, ' + hours + ' hours, ' + minutes + ' minutes', total_days: Math.floor(a / 86400000), total_hours: Math.floor(a / 3600000), calendar_days_from_today: dtUtcDay(p.y, p.m, p.d) - (() => { const t = dtParts(new Date(), tz); return dtUtcDay(t.y, t.m, t.d); })() };
+    }
+    throw new Error('Unknown operation "' + op + '". Use now, weekday, days_between, add, convert or until.');
+  } catch (err) { return { error: String((err && err.message) || err).slice(0, 200) }; }
+}
+
+// ---------- Weather tool for Lumina (Open-Meteo: free, no key, data credited to Open-Meteo.com) ----------
+const WX_CODES = { 0: 'Clear sky', 1: 'Mainly clear', 2: 'Partly cloudy', 3: 'Overcast', 45: 'Fog', 48: 'Freezing fog', 51: 'Light drizzle', 53: 'Drizzle', 55: 'Heavy drizzle', 56: 'Light freezing drizzle', 57: 'Freezing drizzle', 61: 'Light rain', 63: 'Rain', 65: 'Heavy rain', 66: 'Light freezing rain', 67: 'Freezing rain', 71: 'Light snow', 73: 'Snow', 75: 'Heavy snow', 77: 'Snow grains', 80: 'Light rain showers', 81: 'Rain showers', 82: 'Violent rain showers', 85: 'Light snow showers', 86: 'Snow showers', 95: 'Thunderstorm', 96: 'Thunderstorm with hail', 99: 'Thunderstorm with heavy hail' };
+async function runWeather(args) {
+  const raw = String(args.location || '').trim().slice(0, 80);
+  if (!raw) return { error: 'No location given.' };
+  const imperial = String(args.units || '').toLowerCase() === 'imperial';
+  const days = Math.max(1, Math.min(7, parseInt(args.days, 10) || 3));
+  const getJson = async (url) => { const r = await fetch(url, { signal: AbortSignal.timeout(7000) }); if (!r.ok) throw new Error('weather service answered ' + r.status); return r.json(); };
+  try {
+    const parts = raw.split(',').map((x) => x.trim()).filter(Boolean), name = parts[0], hint = (parts[1] || '').toLowerCase();
+    const geo = await getJson('https://geocoding-api.open-meteo.com/v1/search?name=' + encodeURIComponent(name) + '&count=6&language=en&format=json');
+    const list = geo.results || [];
+    if (!list.length) return { error: 'Could not find a place called "' + raw + '". Ask the user for the city and country.' };
+    const hit = (hint && list.find((x) => [x.country, x.admin1, x.country_code].filter(Boolean).some((v) => String(v).toLowerCase().includes(hint)))) || list[0];
+    const q = 'latitude=' + hit.latitude + '&longitude=' + hit.longitude
+      + '&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m,is_day'
+      + '&daily=weather_code,temperature_2m_max,temperature_2m_min,precipitation_sum,precipitation_probability_max,wind_speed_10m_max'
+      + '&timezone=auto&forecast_days=' + days + (imperial ? '&temperature_unit=fahrenheit&wind_speed_unit=mph&precipitation_unit=inch' : '');
+    const w = await getJson('https://api.open-meteo.com/v1/forecast?' + q);
+    const tu = imperial ? 'F' : 'C', wu = imperial ? 'mph' : 'km/h', pu = imperial ? 'in' : 'mm', c = w.current || {}, d = w.daily || {};
+    const forecast = (d.time || []).map((date, i) => {
+      const p = date.split('-').map(Number);
+      return { date, weekday: DT_DAYS[dtWeekday(p[0], p[1], p[2])], condition: WX_CODES[d.weather_code && d.weather_code[i]] || 'Unknown', high: d.temperature_2m_max[i] + '\u00b0' + tu, low: d.temperature_2m_min[i] + '\u00b0' + tu, rain_total: d.precipitation_sum[i] + ' ' + pu, chance_of_rain: (d.precipitation_probability_max && d.precipitation_probability_max[i] != null ? d.precipitation_probability_max[i] + '%' : 'n/a'), max_wind: d.wind_speed_10m_max[i] + ' ' + wu };
+    });
+    return { location: [hit.name, hit.admin1, hit.country].filter(Boolean).join(', '), local_time: c.time, now: { condition: WX_CODES[c.weather_code] || 'Unknown', temperature: c.temperature_2m + '\u00b0' + tu, feels_like: c.apparent_temperature + '\u00b0' + tu, humidity: c.relative_humidity_2m + '%', wind: c.wind_speed_10m + ' ' + wu, rain_now: c.precipitation + ' ' + pu, daytime: c.is_day === 1 }, forecast, source: 'Weather data by Open-Meteo.com' };
+  } catch (err) { return { error: 'The weather service is not reachable right now (' + String((err && err.message) || err).slice(0, 80) + ').' }; }
+}
+
 const worker = {
   // The app asks for { stream: true }: then the answer comes back as a stream of small JSON lines,
   // first the steps she is taking ("searching", "calculating", "drawing"...) and finally the answer.
@@ -373,6 +501,7 @@ const worker = {
     // If search isn't set up or fails, the chat carries on and the app is told why.
     let sources = [];
     let calcs = [];
+    let toolLog = [];
     let searchError = null;
     let systemInstruction = body.system_instruction;
 
@@ -397,9 +526,9 @@ const worker = {
         return { error: 'network' };
       }
     };
-    const withCalcNote = (list) => {
-      const note = '\n\nExact results from the calculator (use these numbers exactly, do not recompute them):\n' +
-        list.map((c) => c.error ? `${c.expression} = (could not be calculated: ${c.error})` : `${c.expression} = ${c.result}`).join('\n');
+    const withToolNote = (list) => {
+      const note = '\n\nExact results from your tools (use these facts exactly, do not recompute or guess them):\n' +
+        list.map((t) => `${t.name}(${t.input}) -> ${t.output}`).join('\n');
       const parts = (body.system_instruction && body.system_instruction.parts) || [{ text: '' }];
       return { parts: [{ text: (parts[0].text || '') + note }, ...parts.slice(1)] };
     };
@@ -439,10 +568,33 @@ const worker = {
         expression: { type: 'STRING', description: 'A maths expression using + - * / ^ ( ) ! % and functions sqrt(), cbrt(), abs(), round(x, places), floor(), ceil(), min(), max(), avg(), sum(), mod(a,b), gcd(), lcm(), ln(), log() (base 10), log2(), exp(), sin(), cos(), tan() (radians; use sind(), cosd(), tand() for degrees), and the constants pi and e. Write plain digits with no thousands separators. Percent: 80*15% means 15 percent of 80. Example: 1500*(1+0.07/12)^(12*5)' }
       }, required: ['expression'] }
     };
+    const dateDecl = {
+      name: 'date_time',
+      description: 'Exact calendar and clock tool. Use it for ANY question about dates or times: what day of the week a date falls on, how many days between two dates, how long until or since a date, adding or subtracting days/weeks/months/years from a date, what time it is now in a city or time zone, and converting a time between time zones. Never work out dates or time zones in your head when this tool can do it.',
+      parameters: { type: 'OBJECT', properties: {
+        operation: { type: 'STRING', description: 'now (current date and time in a time zone), weekday (facts about one date), days_between (date to date2), add (add amount of unit to date), convert (a time from timezone to to_timezone), until (time left until a date)' },
+        date: { type: 'STRING', description: 'YYYY-MM-DD or YYYY-MM-DDTHH:MM (24-hour). "today" and "now" also work.' },
+        date2: { type: 'STRING', description: 'Second date for days_between (defaults to today).' },
+        amount: { type: 'NUMBER', description: 'For add: how many units (negative to go back).' },
+        unit: { type: 'STRING', description: 'For add: days, weeks, months, years, hours or minutes.' },
+        timezone: { type: 'STRING', description: 'IANA time zone name such as Africa/Douala, America/New_York, Asia/Tokyo, Europe/Paris. Leave out to use the user\'s own time zone.' },
+        to_timezone: { type: 'STRING', description: 'For convert: the time zone to convert into.' }
+      }, required: ['operation'] }
+    };
+    const weatherDecl = {
+      name: 'get_weather',
+      description: 'Real weather: the current conditions and a daily forecast (up to 7 days) for any city or place in the world. Use it whenever the user asks about the weather, temperature, rain, wind or a forecast. Never guess the weather.',
+      parameters: { type: 'OBJECT', properties: {
+        location: { type: 'STRING', description: 'City and, if helpful, country, for example "Douala, Cameroon" or "Paris, France"' },
+        days: { type: 'INTEGER', description: 'How many forecast days to return, 1 to 7 (default 3)' },
+        units: { type: 'STRING', description: '"metric" (Celsius, km/h, default) or "imperial" (Fahrenheit, mph)' }
+      }, required: ['location'] }
+    };
     const autoCalcOn = body.autoCalc !== false;
+    const userTz = (typeof body.userTz === 'string' && body.userTz.length < 60) ? body.userTz : 'UTC';
     const autoSearchOn = !!body.autoSearch && !body.search && !!env.TAVILY_API_KEY;
     const autoImageOn = !!body.autoImage && !!env.AI;
-    const toolDecls = [...(autoSearchOn ? [searchDecl] : []), ...(autoImageOn ? [imageDecl] : []), ...(autoCalcOn ? [calcDecl] : [])];
+    const toolDecls = [...(autoSearchOn ? [searchDecl] : []), ...(autoImageOn ? [imageDecl] : []), ...(autoCalcOn ? [calcDecl, dateDecl, weatherDecl] : [])];
     const autoTools = toolDecls.length ? [{ functionDeclarations: toolDecls }] : null;
     const autoTool = !!autoTools;
 
@@ -497,18 +649,37 @@ const worker = {
         const content = first && first.candidates && first.candidates[0] && first.candidates[0].content;
         const fc = content && (content.parts || []).find((x) => x.functionCall && x.functionCall.name === 'web_search');
         const ic = content && (content.parts || []).find((x) => x.functionCall && x.functionCall.name === 'generate_image');
-        const cc = content ? (content.parts || []).filter((x) => x.functionCall && x.functionCall.name === 'calculate') : [];
-        const runCalc = (part) => {
-          const r = safeCalc((part.functionCall.args || {}).expression);
-          emit({ s: 'status', k: 'calc', e: r.expression.slice(0, 60) });
-          if (calcs.length < 12) calcs.push({ expression: r.expression, result: r.error ? null : r.result, error: r.error || null, exact: !!r.exact });
-          return { functionResponse: { name: 'calculate', response: r.error
-            ? { error: r.error, hint: 'Fix the expression and call again, or tell the user you could not calculate it.' }
-            : Object.assign({ result: r.result, exact: r.exact }, r.fraction ? { fraction: r.fraction } : {}) } };
+        // Tools the Worker runs itself: the calculator, the calendar and the weather.
+        const LOCAL_TOOLS = ['calculate', 'date_time', 'get_weather'];
+        const isLocal = (x) => x.functionCall && LOCAL_TOOLS.includes(x.functionCall.name);
+        const cc = content ? (content.parts || []).filter(isLocal) : [];
+        const runLocal = async (part) => {
+          const name = part.functionCall.name, args = part.functionCall.args || {};
+          let out, input;
+          if (name === 'calculate') {
+            const r = safeCalc(args.expression);
+            emit({ s: 'status', k: 'calc', e: r.expression.slice(0, 60) });
+            if (calcs.length < 12) calcs.push({ expression: r.expression, result: r.error ? null : r.result, error: r.error || null, exact: !!r.exact });
+            input = r.expression;
+            out = r.error
+              ? { error: r.error, hint: 'Fix the expression and call again, or tell the user you could not calculate it.' }
+              : Object.assign({ result: r.result, exact: r.exact }, r.fraction ? { fraction: r.fraction } : {});
+          } else if (name === 'date_time') {
+            emit({ s: 'status', k: 'time' });
+            input = JSON.stringify(args).slice(0, 160);
+            out = runDateTime(args, userTz);
+          } else {
+            emit({ s: 'status', k: 'weather', q: String(args.location || '').slice(0, 60) });
+            input = JSON.stringify(args).slice(0, 160);
+            out = await runWeather(args);
+            if (out.error) out.hint = 'Say the weather could not be checked right now, and do not guess it.';
+          }
+          if (toolLog.length < 12) toolLog.push({ name, input, output: JSON.stringify(out).slice(0, 1500) });
+          return { functionResponse: { name, response: out } };
         };
-        const answerCalls = (c) => (c.parts || []).filter((x) => x.functionCall).map((x) => x.functionCall.name === 'calculate'
-          ? runCalc(x)
-          : { functionResponse: { name: x.functionCall.name, response: { error: 'That tool is not available right now.' } } });
+        const answerCalls = (c) => Promise.all((c.parts || []).filter((x) => x.functionCall).map((x) => isLocal(x)
+          ? runLocal(x)
+          : { functionResponse: { name: x.functionCall.name, response: { error: 'That tool is not available right now.' } } }));
         if (ic && autoImageOn) {
           // Lumina decided to draw: make the picture now and answer straight away (no second Gemini request).
           const args = ic.functionCall.args || {};
@@ -544,7 +715,7 @@ const worker = {
           // Hand Gemini its own tool call back (unchanged, so its thought signature
           // survives) together with the search results, and have it answer.
           const modelTurn = Object.assign({ role: 'model' }, content);
-          const followUp = [...body.contents, modelTurn, { role: 'user', parts: (content.parts || []).filter((x) => x.functionCall).map((x) => x.functionCall.name === 'calculate' ? runCalc(x) : { functionResponse: { name: 'web_search', response: fnResponse } }) }];
+          const followUp = [...body.contents, modelTurn, { role: 'user', parts: await Promise.all((content.parts || []).filter((x) => x.functionCall).map((x) => isLocal(x) ? runLocal(x) : { functionResponse: { name: 'web_search', response: fnResponse } })) }];
           emit({ s: 'status', k: 'write' });
           let second = await callGemini(true, { tools: autoTools, toolConfig: { functionCallingConfig: { mode: 'NONE' } }, contents: followUp });
           const secondText = second.ok ? textOf(await readJson(second)) : '';
@@ -554,9 +725,9 @@ const worker = {
           }
           upstream = second;
         } else if (cc.length) {
-          // Lumina asked the calculator: run it, hand the exact results back, and let her answer.
+          // Lumina asked one of the Worker's own tools (calculator, calendar, weather): run it, hand the exact results back, and let her answer.
           // She may ask again (for a step that depends on an earlier result), up to three rounds.
-          let turnContents = [...body.contents, Object.assign({ role: 'model' }, content), { role: 'user', parts: answerCalls(content) }];
+          let turnContents = [...body.contents, Object.assign({ role: 'model' }, content), { role: 'user', parts: await answerCalls(content) }];
           let second = null;
           emit({ s: 'status', k: 'write' });
           for (let round = 0; round < 3; round++) {
@@ -564,16 +735,16 @@ const worker = {
             if (!second.ok) break;
             const j2 = await readJson(second);
             const c2 = j2 && j2.candidates && j2.candidates[0] && j2.candidates[0].content;
-            const more = c2 ? (c2.parts || []).filter((x) => x.functionCall && x.functionCall.name === 'calculate') : [];
+            const more = c2 ? (c2.parts || []).filter(isLocal) : [];
             if (more.length && round < 2) {
-              turnContents = [...turnContents, Object.assign({ role: 'model' }, c2), { role: 'user', parts: answerCalls(c2) }];
+              turnContents = [...turnContents, Object.assign({ role: 'model' }, c2), { role: 'user', parts: await answerCalls(c2) }];
               continue;
             }
             break;
           }
           const secondText = second && second.ok ? textOf(await readJson(second)) : '';
           if (!second || !second.ok || !secondText || FAKE_CALL.test(secondText)) {
-            second = await callGemini(true, { system_instruction: withCalcNote(calcs) });
+            second = await callGemini(true, { system_instruction: withToolNote(toolLog) });
           }
           upstream = second;
         } else if (firstText && FAKE_CALL.test(firstText)) {
